@@ -10,9 +10,19 @@ from dsh.host.url_current import _url
 from dsh.web.web_service import WebError
 
 WEB_FETCH_MAX_URL_LENGTH = 2048
-with (Path(__file__).resolve().parents[1]/'resources/text_decoder_022.json').open(encoding='utf-8') as _stream:
-    _DECODERS = json.load(_stream)
-_CODECS = {'utf-16le': 'utf-16-le', 'utf-16be': 'utf-16-be'}
+_DECODERS_CACHE = None
+_GB_STARTS_CACHE = None
+
+
+def _get_decoders():
+    global _DECODERS_CACHE, _GB_STARTS_CACHE
+    if _DECODERS_CACHE is None:
+        with (Path(__file__).resolve().parents[1] / 'resources/text_decoder_022.json').open(encoding='utf-8') as _stream:
+            _DECODERS_CACHE = json.load(_stream)
+        _GB_STARTS_CACHE = [
+            row[0] for row in _DECODERS_CACHE.get('dbcs', {}).get('gb18030', {}).get('ranges', [])
+        ]
+    return _DECODERS_CACHE, _GB_STARTS_CACHE
 
 
 def _decodeUtf8(data, stream, fatal):
@@ -39,7 +49,7 @@ def _decodeUtf8(data, stream, fatal):
 
 
 def _decodeIso(data, state, flag, stream):
-    result = []; index = 0; table = _DECODERS['iso2022']
+    decoders, _ = _get_decoders(); result = []; index = 0; table = decoders['iso2022']
     while index < len(data):
         byte = data[index]
         if byte == 27:
@@ -73,7 +83,7 @@ def _decodeIso(data, state, flag, stream):
 
 
 def _decodeDbcs(data, encoding, stream):
-    table = _DECODERS['dbcs'][encoding]; result = []; index = 0
+    decoders, gb_starts = _get_decoders(); table = decoders['dbcs'][encoding]; result = []; index = 0
     while index < len(data):
         first = data[index]; leaf = table['single'][first]
         if leaf is None:
@@ -153,7 +163,7 @@ class TextDecoder:
         self._isoState = 'ascii'; self._isoFlag = False
 
     def decode(self, data, stream=False):
-        table = _DECODERS['singleByte'].get(self.encoding)
+        decoders, _ = _get_decoders(); table = decoders['singleByte'].get(self.encoding)
         if table is not None: return ''.join(table[value] for value in data)
         if self.encoding in ('utf-8', 'iso-2022-jp'):
             input_size = len(data)
@@ -177,7 +187,7 @@ class TextDecoder:
             if not stream:
                 self._bomSeen = False; self._isoState = 'ascii'; self._isoFlag = False
             return value
-        if self.encoding in _DECODERS.get('dbcs', {}):
+        if self.encoding in decoders.get('dbcs', {}):
             data = self._pending+data
             value, consumed = _decodeDbcs(data, self.encoding, stream)
             self._pending = data[consumed:] if stream else b''
@@ -197,7 +207,7 @@ class TextDecoder:
 
 def _encoding(label):
     # Encoding labels use the ASCII whitespace set, independently of trim().
-    return _DECODERS['aliases'].get(label.strip(' \t\n\f\r').lower())
+    return _get_decoders()[0]['aliases'].get(label.strip(' \t\n\f\r').lower())
 
 
 def decoderForCharset(charset=None):
@@ -209,4 +219,3 @@ def decoderForCharset(charset=None):
     raise WebError('unsupported charset "'+declared+'"', 'WEB_UNSUPPORTED_CONTENT_TYPE')
 
 
-_GB_STARTS = [row[0] for row in _DECODERS.get('dbcs', {}).get('gb18030', {}).get('ranges', [])]

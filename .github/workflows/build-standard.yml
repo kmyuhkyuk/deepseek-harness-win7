@@ -1,0 +1,287 @@
+name: Build DSH Standard Installers
+
+on:
+  workflow_dispatch:
+
+jobs:
+  build-standard:
+    runs-on: windows-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        arch: [x64, x86]
+
+    steps:
+      - name: Initialize environment paths
+        shell: pwsh
+        run: |
+          "TOOLS_DIR=${{ runner.temp }}\dsh-tools" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+          "OUT_ROOT=${{ runner.temp }}\dsh-std-${{ github.run_id }}-${{ matrix.arch }}" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+          "DSH_OFFICE_RUNTIME_INPUT_ROOT=${{ runner.temp }}\dsh-tools\office-runtime" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          submodules: recursive
+
+      - name: Verify reference directory exists
+        shell: pwsh
+        run: |
+          if (-not (Test-Path "reference\apps\desktop\src\host-protocol.ts")) {
+            Write-Error "Missing reference/apps/desktop/src/host-protocol.ts. Ensure reference is checked out properly."
+            exit 1
+          }
+
+      - name: Set up Python 3.8.10
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.8.10'
+          architecture: 'x64'
+
+      - name: Initialize build virtual environment
+        shell: pwsh
+        run: |
+          python -m venv .venv
+          .venv/Scripts/python.exe -m pip install --upgrade pip
+          if (Test-Path requirements.txt) {
+            .venv/Scripts/pip.exe install -r requirements.txt
+          }
+
+      - name: Cache Electron, NSIS, Office runtime, and x86 runtime inputs
+        uses: actions/cache@v4
+        with:
+          path: ${{ runner.temp }}\dsh-tools
+          key: dsh-std-tools-v4-${{ hashFiles('scripts/desktop-tool-inputs.json', 'scripts/x86-inputs.json', 'scripts/office-runtime-inputs.json', 'dsh/office/runtime_inputs.py') }}
+
+      - name: Download pinned Electron 22.3.27 and NSIS 3.13 archives
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force -Path $env:TOOLS_DIR | Out-Null
+          $toolCfg = Get-Content "scripts/desktop-tool-inputs.json" -Raw | ConvertFrom-Json
+          $targets = @($toolCfg.nsis)
+
+          if ("${{ matrix.arch }}" -eq "x64") {
+            $targets += $toolCfg.electron
+          } else {
+            $x86Cfg = Get-Content "scripts/x86-inputs.json" -Raw | ConvertFrom-Json
+            $targets += ($x86Cfg.downloads | Where-Object { $_.name -eq "electron-v22.3.27-win32-ia32.zip" })
+          }
+
+          foreach ($item in $targets) {
+            $name = if ($item.name) { $item.name } else { Split-Path $item.url -Leaf }
+            $dest = Join-Path $env:TOOLS_DIR $name
+
+            if ((Test-Path $dest) -and ((Get-Item $dest).Length -lt 100000)) {
+              Remove-Item $dest -Force
+            }
+
+            if (-not (Test-Path $dest)) {
+              $candidateUrls = @($item.url)
+              if ($item.url -like "*downloads.sourceforge.net*") {
+                $relPath = $item.url -replace "^https?://downloads\.sourceforge\.net/project/", ""
+                $candidateUrls = @(
+                  "https://master.dl.sourceforge.net/project/$relPath`?viasf=1",
+                  "https://cfhcable.dl.sourceforge.net/project/$relPath`?viasf=1",
+                  "https://ayera.dl.sourceforge.net/project/$relPath`?viasf=1",
+                  "https://pilotfiber.dl.sourceforge.net/project/$relPath`?viasf=1",
+                  $item.url
+                )
+              }
+
+              $downloaded = $false
+              foreach ($u in $candidateUrls) {
+                Write-Host "Downloading $name from $u..."
+                curl.exe -fL -A "Wget/1.21.4" $u -o $dest
+                if ($LASTEXITCODE -eq 0 -and (Test-Path $dest) -and ((Get-Item $dest).Length -gt 100000)) {
+                  $downloaded = $true
+                  break
+                }
+                Remove-Item $dest -Force -ErrorAction SilentlyContinue
+              }
+
+              if (-not $downloaded) {
+                throw "Failed to download $name from all candidate URLs"
+              }
+            }
+          }
+
+      - name: Acquire and verify offline Office runtime
+        shell: pwsh
+        run: |
+          $arch = "${{ matrix.arch }}"
+          $officeArchDir = Join-Path $env:DSH_OFFICE_RUNTIME_INPUT_ROOT $arch
+
+          if (-not (Test-Path "$officeArchDir\runtime.json")) {
+            $pnpmSource = $null
+            foreach ($candidate in @(".", "reference")) {
+              if (Test-Path "$candidate\node_modules\.pnpm\@deepseek-ai+libreoffice-kit-wasm@0.2.3") {
+                $pnpmSource = (Resolve-Path $candidate).Path
+                break
+              }
+            }
+
+            if (-not $pnpmSource) {
+              corepack enable
+              corepack prepare pnpm@11.28.5 --activate
+              if ($LASTEXITCODE -ne 0) { throw "Failed to activate pnpm@11.28.5 via corepack" }
+
+              if (Test-Path "reference\pnpm-lock.yaml") {
+                pnpm --dir reference install --frozen-lockfile --ignore-scripts
+                if ($LASTEXITCODE -ne 0) { throw "pnpm install failed in reference/" }
+                $pnpmSource = (Resolve-Path "reference").Path
+              } elseif (Test-Path "pnpm-lock.yaml") {
+                pnpm install --frozen-lockfile --ignore-scripts
+                if ($LASTEXITCODE -ne 0) { throw "pnpm install failed in root" }
+                $pnpmSource = (Resolve-Path ".").Path
+              } else {
+                throw "Could not locate pnpm-lock.yaml in . or reference/ to install @deepseek-ai/libreoffice-kit-wasm@0.2.3"
+              }
+            }
+
+            $nodeExe = (Get-Command node).Source
+            $acquireOut = "$env:OUT_ROOT\office-acquire"
+
+            $acquired = $false
+            for ($attempt = 1; $attempt -le 5; $attempt++) {
+              if (Test-Path $acquireOut) {
+                Remove-Item -Path $acquireOut -Recurse -Force
+              }
+              Write-Host "Running acquire_office_runtime.py (attempt $attempt/5)..."
+              .venv/Scripts/python.exe scripts/acquire_office_runtime.py `
+                --source $pnpmSource `
+                --node $nodeExe `
+                --output $acquireOut `
+                --architecture $arch
+              if ($LASTEXITCODE -eq 0) {
+                $acquired = $true
+                break
+              }
+              Start-Sleep -Seconds 5
+            }
+            if (-not $acquired) { throw "acquire_office_runtime.py failed after 5 attempts" }
+
+            New-Item -ItemType Directory -Force -Path $env:DSH_OFFICE_RUNTIME_INPUT_ROOT | Out-Null
+            Copy-Item -Path "$acquireOut\$arch" -Destination $officeArchDir -Recurse -Force
+          }
+
+          $env:PYTHONPATH = "."
+          .venv/Scripts/python.exe -c "from scripts.office_runtime_inputs import verified_manifest; verified_manifest(r'$officeArchDir', '$arch')"
+          if ($LASTEXITCODE -ne 0) { throw "verified_manifest failed" }
+
+      - name: Prepare x64 runtime and build x64 Standard installer
+        if: matrix.arch == 'x64'
+        shell: pwsh
+        run: |
+          $nsisZip = Get-ChildItem -Path $env:TOOLS_DIR -Filter "nsis-*.zip" | Select-Object -First 1
+          $electronZip = Get-ChildItem -Path $env:TOOLS_DIR -Filter "electron-*-x64.zip" | Select-Object -First 1
+          $hostPythonDir = Split-Path (Get-Command python).Source -Parent
+
+          $cleanPyDir = "$env:OUT_ROOT\x64-python"
+          Copy-Item -Path $hostPythonDir -Destination $cleanPyDir -Recurse -Force
+          Remove-Item -Path "$cleanPyDir\python-*-amd64.exe" -Force -ErrorAction SilentlyContinue
+          Remove-Item -Path "$cleanPyDir\Lib\distutils\command\wininst-*.exe" -Force -ErrorAction SilentlyContinue
+          Remove-Item -Path "$cleanPyDir\Doc", "$cleanPyDir\tcl", "$cleanPyDir\Tools", "$cleanPyDir\Scripts" -Recurse -Force -ErrorAction SilentlyContinue
+
+          $sitePkgDir = "$env:OUT_ROOT\x64-site-packages"
+          New-Item -ItemType Directory -Force -Path $sitePkgDir | Out-Null
+          Get-ChildItem -Path ".venv\Lib\site-packages" -Exclude "pip*","setuptools*","wheel*","_distutils_hack","distutils-precedence.pth","__pycache__" |
+            Copy-Item -Destination $sitePkgDir -Recurse -Force
+
+          .venv/Scripts/python.exe scripts/build_portable.py `
+            --architecture x64 `
+            --python-runtime $cleanPyDir `
+            --site-packages $sitePkgDir `
+            --output-dir "$env:OUT_ROOT\portable"
+          if ($LASTEXITCODE -ne 0) { throw "build_portable.py failed" }
+
+          .venv/Scripts/python.exe scripts/build_desktop.py `
+            --edition standard `
+            --architecture x64 `
+            --portable-dir "$env:OUT_ROOT\portable\dsh-win7-portable" `
+            --electron-archive $electronZip.FullName `
+            --nsis-archive $nsisZip.FullName `
+            --output-dir "$env:OUT_ROOT\desktop"
+          if ($LASTEXITCODE -ne 0) { throw "build_desktop.py failed" }
+
+      - name: Prepare x86 runtime and build x86 Standard installer
+        if: matrix.arch == 'x86'
+        shell: pwsh
+        run: |
+          $x86InputsDir = "$env:TOOLS_DIR\x86-inputs"
+          $x86OutDir = "$env:OUT_ROOT\x86-runtime"
+          $nsisZip = Get-ChildItem -Path $env:TOOLS_DIR -Filter "nsis-*.zip" | Select-Object -First 1
+          $electronZip = Get-ChildItem -Path $env:TOOLS_DIR -Filter "electron-*-ia32.zip" | Select-Object -First 1
+          $hostPythonDir = Split-Path (Get-Command python).Source -Parent
+
+          .venv/Scripts/python.exe scripts/prepare_x86_runtime.py `
+            --inputs-dir $x86InputsDir `
+            --stdlib-runtime $hostPythonDir `
+            --output $x86OutDir `
+            --download
+          if ($LASTEXITCODE -ne 0) { throw "prepare_x86_runtime.py failed" }
+
+          $pyExe = Get-ChildItem -Path $x86OutDir -Filter "python.exe" -Recurse | Select-Object -First 1
+          if (-not $pyExe) { throw "Could not locate 32-bit python.exe in $x86OutDir" }
+          $pyRuntimeDir = $pyExe.DirectoryName
+
+          $sitePkgDir = "$env:OUT_ROOT\x86-site-packages"
+          New-Item -ItemType Directory -Force -Path $sitePkgDir | Out-Null
+
+          Get-ChildItem -Path ".venv\Lib\site-packages" -Exclude "pip*","setuptools*","wheel*","_distutils_hack","distutils-precedence.pth","__pycache__" |
+            Copy-Item -Destination $sitePkgDir -Recurse -Force
+
+          $wheels = Get-ChildItem -Path $x86InputsDir -Filter "*.whl" -Recurse
+          if ($wheels.Count -eq 0) { throw "No x86 .whl files found in $x86InputsDir" }
+
+          .venv/Scripts/python.exe -m pip install `
+            --no-index `
+            --no-deps `
+            --upgrade `
+            --force-reinstall `
+            --platform win32 `
+            --python-version 38 `
+            --implementation cp `
+            --abi cp38 `
+            --only-binary=:all: `
+            --target $sitePkgDir `
+            $wheels.FullName
+          if ($LASTEXITCODE -ne 0) { throw "Failed to install x86 wheels into $sitePkgDir" }
+
+          .venv/Scripts/python.exe scripts/build_portable.py `
+            --architecture x86 `
+            --python-runtime $pyRuntimeDir `
+            --site-packages $sitePkgDir `
+            --output-dir "$env:OUT_ROOT\portable"
+          if ($LASTEXITCODE -ne 0) { throw "build_portable.py failed" }
+
+          .venv/Scripts/python.exe scripts/build_desktop.py `
+            --edition standard `
+            --architecture x86 `
+            --portable-dir "$env:OUT_ROOT\portable\dsh-win7-portable" `
+            --electron-archive $electronZip.FullName `
+            --nsis-archive $nsisZip.FullName `
+            --output-dir "$env:OUT_ROOT\desktop"
+          if ($LASTEXITCODE -ne 0) { throw "build_desktop.py failed" }
+
+      - name: Collect installer artifacts and generate SHA256SUMS
+        shell: pwsh
+        run: |
+          $distDir = "$env:OUT_ROOT\release"
+          New-Item -ItemType Directory -Force -Path $distDir | Out-Null
+          
+          Copy-Item -Path "$env:OUT_ROOT\desktop\dsh-desktop-standard-setup-*.exe" -Destination $distDir
+          Copy-Item -Path "$env:OUT_ROOT\desktop\desktop-build.json" -Destination $distDir
+
+          $files = Get-ChildItem -Path $distDir -File | Where-Object { $_.Name -ne "SHA256SUMS.txt" }
+          $lines = foreach ($f in $files) {
+            $hash = (Get-FileHash -Path $f.FullName -Algorithm SHA256).Hash.ToLower()
+            "$hash  $($f.Name)"
+          }
+          $lines | Out-File -FilePath "$distDir\SHA256SUMS.txt" -Encoding utf8
+
+      - name: Upload Standard installer artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: dsh-desktop-standard-${{ matrix.arch }}
+          path: ${{ runner.temp }}\dsh-std-${{ github.run_id }}-${{ matrix.arch }}\release\*
+          if-no-files-found: error
