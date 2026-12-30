@@ -5,6 +5,7 @@ import path from 'node:path';
 import {pathToFileURL} from 'node:url';
 import {browserCompatibilityInput} from './browser_compat_input.mjs';
 import {checkOverlayPalette,checkMixedPanels,checkPinnedPanels} from './browser_overlay_semantics.mjs';
+import {checkScrollSurfaces} from './browser_scroll_semantics.mjs';
 const [source,out,legacyExecutable,modernExecutable]=process.argv.slice(2),root=process.cwd();
 assert.ok(source&&out,'Explicit Source and fresh output directory required');
 await fs.mkdir(out,{recursive:false});
@@ -50,6 +51,7 @@ try{
   result.version=browser.version();
   await checkOverlayPalette(browser,input.script,result.rows);
   await checkMixedPanels(browser,input.script,result.rows);
+  await checkScrollSurfaces(browser,input.script,result.rows);
   await page.evaluate(()=>{
     const style=document.querySelector('button').style;
     style.setProperty('anchor-name','--first','important');
@@ -495,6 +497,28 @@ try{
   assert.deepEqual(await elevationValues(),beforeElevation);
   await elevation.evaluate(()=>document.body.dataset.dsDarkTheme='');
   assert.deepEqual(await elevationValues(),darkElevation);
+  assert.deepEqual(await elevation.evaluate(async()=>{
+    const attribute='data-dsh-host-elevation-inline';
+    const override=document.querySelector('#override');
+    const child=override.firstElementChild;
+    const colors=()=>[override.hasAttribute(attribute),getComputedStyle(child).getPropertyValue('--dsw-elevation-stroke').trim()];
+    const samples=[colors()];
+    override.style.cssText='top:15px';
+    await Promise.resolve();
+    samples.push(colors());
+    override.style.setProperty('--dsw-elevation-stroke','0 0 0 0.5px purple');
+    await Promise.resolve();
+    samples.push(colors());
+    const clone=override.cloneNode(true);
+    clone.id='temporary';
+    clone.removeAttribute(attribute);
+    document.body.append(clone);
+    await Promise.resolve();
+    const added=clone.hasAttribute(attribute);
+    clone.remove();
+    await Promise.resolve();
+    return [samples,added,clone.hasAttribute(attribute)];
+  }),[[[true,'0 0 0 0.5px red'],[false,'0 0 0 0.5px red'],[true,'0 0 0 0.5px red']],true,false]);
   await elevation.evaluate(()=>{
     const plugin=document.createElement('style');plugin.id='plugin-elevation';
     plugin.textContent='#local {--dsw-elevation-stroke:0 0 0 0.5px orange}';document.head.append(plugin);
@@ -507,6 +531,7 @@ try{
   await elevation.waitForFunction(()=>document.querySelector('#elevation').sheet.cssRules[1].selectorText.includes(':where('));
   assert.deepEqual(await elevationValues(),darkElevation);
   await elevation.evaluate(()=>window[Symbol.for('deepseek-win7.host.color-mix')].dispose());
+  assert.equal(await elevation.locator('[data-dsh-host-elevation-inline]').count(),0);
   assert.equal(await elevation.locator('#elevation').evaluate(node=>node.sheet.cssRules[1].selectorText),'body, body *');
   await elevation.close();
   result.rows.push({name:'elevation-preserves-theme-pseudo-inline-and-plugin-overrides'});
@@ -548,12 +573,33 @@ try{
   await themePage.evaluate(async()=>{
     const chunk=document.createElement('p');
     chunk.textContent='markdown';
+    chunk.insertAdjacentHTML('beforeend','<span style="color:var(--shiki-token)"></span>'.repeat(100));
     document.querySelector('main').append(chunk);
     chunk.className='complete';
     for(let i=0;i<4;i++)await new Promise(requestAnimationFrame);
   });
   const after=await themeFacts();
   assert.equal(after.scopeQueries,before.scopeQueries,'Neutral interactions should not scan palette scopes');
+  await themePage.evaluate(()=>{
+    const group=document.createElement('div');
+    group.id='highlight';
+    group.innerHTML='<section style="color:var(--shiki-token); --dsw-alias-interactive-bg-hover/**/: #ff0000">'+
+      '<div class="swatch"></div></section>';
+    document.querySelector('main').append(group);
+  });
+  await themePage.waitForFunction(()=>getComputedStyle(document.querySelector('#highlight .swatch')).backgroundColor
+    ==='rgba(255, 0, 0, 0.5)');
+  await paint(lightHover);
+  await themePage.locator('#highlight section').evaluate(node=>node.removeAttribute('style'));
+  await themePage.waitForFunction(light=>getComputedStyle(document.querySelector('#highlight .swatch')).backgroundColor
+    ===light,lightHover);
+  await themePage.locator('#highlight section').evaluate(node=>
+    node.setAttribute('style','--dsw-alias-interactive-bg-hover/**/: #0000ff'));
+  await themePage.waitForFunction(()=>getComputedStyle(document.querySelector('#highlight .swatch')).backgroundColor
+    ==='rgba(0, 0, 255, 0.5)');
+  await themePage.locator('#highlight').evaluate(node=>node.remove());
+  await themePage.waitForFunction(before=>
+    window[Symbol.for('deepseek-win7.host.color-mix')].current.facts.cascaded===before,before.cascaded);
   await themePage.evaluate(()=>document.body.dataset.dsDarkTheme='');
   await paint('rgba(255, 255, 255, 0.04)');
   const swatch=themePage.locator('.swatch');
@@ -657,6 +703,20 @@ try{
   },trend);
   await inlinePaint('another','rgba(100, 110, 120, 0.12)');
   assert.equal((await inlineFacts()).styleScans,trendBefore.styleScans);
+  // A nested declaration can rebind a color even if all preceding spans
+  // merely reference variables. Keep escaped declarations on the CSSOM path.
+  for(const key of ['--color-neutral-500',String.raw`--color-neutral-\35 00`]){
+    await inline.evaluate(([value,key])=>{
+      const group=document.createElement('div');
+      group.id='nested';
+      group.innerHTML='<span style="color:var(--shiki-token)"></span>'.repeat(100)+
+        '<section style="display:block; '+key+':#ff0000"><div id="sample" style="background:'+value+'"></div></section>';
+      document.body.append(group);
+    },[trend,key]);
+    await inlinePaint('sample','rgba(255, 0, 0, 0.12)');
+    await inline.locator('#nested').evaluate(node=>node.remove());
+    await inlinePaint('bar','rgba(100, 110, 120, 0.12)');
+  }
   await inline.evaluate(()=>document.querySelector('#tokens').sheet.cssRules[1].style.setProperty('--color-neutral-500','#b4bec8'));
   await inlinePaint('another','rgba(180, 190, 200, 0.12)');
   await inlinePaint('bar','rgba(180, 190, 200, 0.12)');
@@ -872,6 +932,15 @@ try{
   await scroll.locator('main').evaluate(node=>{node.className='other';});
   assert.deepEqual(await scrollStyle(),['rgb(1, 2, 3)','none','auto']);
   await extra.evaluate(node=>{node.textContent=node.textContent.replace('.other','.newer');});
+  assert.deepEqual(await scrollStyle(),['rgb(0, 0, 0)','auto','auto']);
+  await scroll.evaluate(node=>{
+    const branch=document.createElement('div');
+    branch.id='branch';
+    branch.innerHTML='<div class="newer"></div><div class="chat" data-chat-following-tail></div>';
+    node.append(branch);
+  });
+  assert.deepEqual(await scrollStyle(),['rgb(1, 2, 3)','none','none']);
+  await scroll.locator('#branch').evaluate(node=>node.remove());
   assert.deepEqual(await scrollStyle(),['rgb(0, 0, 0)','auto','auto']);
   await scroll.locator('main').evaluate(node=>{node.className='newer';});
   assert.deepEqual(await scrollStyle(),['rgb(1, 2, 3)','none','auto']);

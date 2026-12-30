@@ -10,9 +10,11 @@ from types import SimpleNamespace
 import pytest
 
 from scripts.issue23.fixture import exercise_overlays, history
-from scripts.issue23.overlays import check_snapshot
+from scripts.issue23.mixed import LIVE_CALLS, TURNS, MixedTurn, history as mixed_history
+from scripts.issue23.overlays import caption_matches, check_snapshot
 from scripts.issue23.replay import parse_args
 from scripts.issue23.report import stats, summarize, validate
+from scripts.issue23.scroll import check_scroll
 
 
 def test_interaction_history_is_opt_in_and_preserves_turn_boundary():
@@ -28,6 +30,98 @@ def test_interaction_history_is_opt_in_and_preserves_turn_boundary():
     assert insert["target"] == claim["target"] == "next-step"
     assert claim["removedCount"] == 1
     assert insert["inserted"][0]["id"] == [e["data"]["id"] for e in expanded if e["type"] == "user/message"][-2]
+
+
+def test_scroll_history_uses_mixed_steps_and_paired_calls():
+    ctx = SimpleNamespace(sessions=SimpleNamespace(format_version=4, messageProjections=[]))
+    events = mixed_history(ctx, "audit")
+
+    def rows(kind):
+        return [e["data"] for e in events if e["type"] == kind]
+
+    assert [r["turn"] for r in rows("turn/end")] == [1, 2, 3, 4, 5]
+    assert rows("step/start") == rows("step/end") == [
+        dict(turn=t, step=i) for t in range(1, 6) for i in range(1, 65)]
+    messages = [r["message"] for r in rows("assistant/message")]
+    assert len(messages) == 320 and all(m["source"]["kind"] == "model" for m in messages)
+    assert all(m["content"][0]["type"] == "reasoning" for m in messages)
+    assert any({p["type"] for p in m["content"]} == {"reasoning", "text", "tool-call"} for m in messages)
+    emitted = [p["id"] for m in messages for p in m["content"] if p["type"] == "tool-call"]
+    assert len(emitted) == len(set(emitted)) == 390
+    assert emitted == [r["callId"] for r in rows("tool/call")]
+    assert emitted == [r["message"]["toolCallId"] for r in rows("tool/result")]
+    assert all(r["message"]["source"] == dict(kind="tool", callId=r["toolCallId"]) for r in rows("tool/result"))
+
+
+def test_workspace_scroll_uses_the_large_python_edit_once(tmp_path):
+    (tmp_path / "scroll-mode").write_text("workspace", encoding="utf-8")
+    fixture = MixedTurn(tmp_path)
+    assert not fixture.combined and fixture.count == 1
+    fixture.step = 1
+    name, args = fixture.tool()
+    assert name == "write" and args["file_path"] == "audit_1.py"
+    assert len(args["content"].splitlines()) == 1400
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("mode", ["combined", "control"])
+async def test_combined_scroll_keeps_review_and_live_receipts_separate(tmp_path, mode):
+    (tmp_path / "scroll-mode").write_text(mode, encoding="utf-8")
+    fixture = MixedTurn(tmp_path)
+    events = []
+    turns = []
+
+    def followup(message):
+        turns.append(fixture.mode)
+        assert fixture.step == 0
+
+    async def finish():
+        turn = TURNS + len(turns)
+        for step in range(1, fixture.count + 1):
+            fixture.step = step
+            name, args = fixture.tool()
+            if len(turns) == 1:
+                assert name == "write" and len(args["content"].splitlines()) == 1400
+                events.append(dict(type="workspace/changes", data=dict(turn=turn)))
+            else:
+                assert name == "read" and args["file_path"] == "report.md"
+            events.append(dict(type="tool/result", data=dict(turn=turn, message={"isError": False})))
+        events.append(dict(type="turn/end", data=dict(turn=turn, reason=dict(kind="completed"))))
+
+    agent = SimpleNamespace(followup=followup, whenIdle=finish, session=SimpleNamespace(events=events))
+    (tmp_path / "begin").touch()
+    (tmp_path / "begin-live").touch()
+    await fixture.run(agent)
+    assert not (tmp_path / "turn-error.txt").exists()
+    assert turns == ["large", "live"]
+    for path, n, calls, changes in (("turn.json", 1, 1, 1), ("live-turn.json", 2, LIVE_CALLS, 0)):
+        receipt = json.loads((tmp_path / path).read_text(encoding="utf-8"))
+        assert receipt["last"]["data"]["turn"] == TURNS + n
+        assert (receipt["calls"], receipt["changes"], receipt["errors"]) == (calls, changes, 0)
+
+
+@pytest.mark.parametrize("name", ["dwell", "away", "inside", "closed", "step80"])
+def test_scroll_rejects_wrong_recipient_and_no_movement(name):
+    target = "preview" if name == "inside" else "chat"
+    other = "chat" if name == "inside" else "preview"
+    sample = {"wheel": {target: 100, other: 0, "other": 0},
+              "span": {target: 2700, other: 0}, "after": {"errors": 0}, "mounted": name != "dwell"}
+    check_scroll(name, sample)
+    if name == "dwell":
+        with pytest.raises(RuntimeError, match="mounted"):
+            check_scroll(name, dict(sample, mounted=True))
+    sample["wheel"][other] = 98
+    sample["wheel"][target] = 2
+    with pytest.raises(RuntimeError, match="captured|Wheel left"):
+        check_scroll(name, sample)
+    sample["wheel"] = {target: 100, other: 0, "other": 0}
+    sample["span"][target] = 110
+    with pytest.raises(RuntimeError, match="movement"):
+        check_scroll(name, sample)
+    sample["span"][target] = 2700
+    sample["after"]["errors"] = 1
+    with pytest.raises(RuntimeError, match="Page error"):
+        check_scroll(name, sample)
 
 
 def observation(name="a"):
@@ -112,7 +206,7 @@ def test_ineligible_run(change):
 
 def test_overlay_replay_is_opt_in_and_separate_from_stream_benchmark():
     args = parse_args(["web", "run"])
-    assert not (args.overlays or args.offscreen or args.interactions or args.isolated_vm)
+    assert not (args.overlays or args.offscreen or args.interactions or args.isolated_vm or args.scroll)
     assert args.browser is None
     web = parse_args(["web", "run", "--browser", "chrome.exe", "--overlays", "--offscreen", "--page", "full"])
     assert web.browser == Path("chrome.exe") and web.page == "full" and web.overlays and web.offscreen
@@ -121,12 +215,20 @@ def test_overlay_replay_is_opt_in_and_separate_from_stream_benchmark():
     assert desktop.electron == Path("electron.exe") and desktop.overlays and not desktop.offscreen
 
 
+@pytest.mark.parametrize("mode", ["live", "review", "large", "combined", "control", "workspace"])
+def test_scroll_is_separate_from_overlay_and_stream_benchmarks(mode):
+    args = parse_args(["desktop", "run", "--electron", "electron.exe", "--offscreen", "--scroll", mode,
+                       "--page", "full"])
+    assert args.scroll == mode and args.page == "full" and args.offscreen
+    assert not args.overlays and not args.interactions
+
+
 def test_standalone_replay_and_host_bootstrap_without_pythonpath(tmp_path):
     folder = Path(__file__).resolve().parents[1] / "scripts" / "issue23"
     python = [sys.executable, "-I", "-B"]
     result = subprocess.run(python + [str(folder / "replay.py"), "--help"], cwd=str(tmp_path),
                             capture_output=True, timeout=30, check=True)
-    assert b"--overlays" in result.stdout
+    assert b"--overlays" in result.stdout and b"--scroll" in result.stdout
     # Load the actual child entry without starting the server.
     subprocess.run(python + ["-c", "import runpy, sys; runpy.run_path(sys.argv[1])", str(folder / "fixture.py")],
                    cwd=str(tmp_path), timeout=30, check=True)
@@ -135,6 +237,8 @@ def test_standalone_replay_and_host_bootstrap_without_pythonpath(tmp_path):
 @pytest.mark.parametrize("argv", [
     ["web", "run", "--offscreen"],
     ["web", "run", "--overlays", "--interactions"],
+    ["web", "run", "--scroll", "large", "--overlays"],
+    ["web", "run", "--scroll", "live", "--interactions"],
     ["desktop", "run", "--overlays"],
     ["desktop", "run", "--overlays", "--electron", "electron.exe", "--browser", "chrome.exe"],
 ])
@@ -142,6 +246,18 @@ def test_reject_incompatible_probe_options(argv):
     with pytest.raises(SystemExit) as exc:
         parse_args(argv)
     assert exc.value.code == 2
+
+
+def test_caption_excludes_collapsed_controls_without_blocking_drag():
+    state = dict(active=True, viewport=520, width=520, height=40, buttons=[[26, 20], [62, 20], [316, 20]],
+                 holes=[[12, 6, 40, 34], [48, 6, 76, 34], [123, 4, 333, 36]])
+    assert caption_matches(state)
+    assert not caption_matches(dict(state, width=1280))
+    assert not caption_matches(dict(state, active=False))
+    assert not caption_matches(dict(state, buttons=[]))
+    assert not caption_matches(dict(state, holes=[[0, 0, 520, 40]]))
+    state["holes"][1] = [97, 6, 125, 34]
+    assert not caption_matches(state)
 
 
 def overlay_state(opened=False):
